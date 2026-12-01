@@ -18,6 +18,7 @@ const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const loader = document.getElementById('loader');
 const loaderPercent = document.getElementById('loader-percent');
 const loaderBar = document.getElementById('loader-bar');
+const loaderStatus = document.getElementById('loader-status');
 const siteHeader = document.querySelector('.site-header');
 const scrollProgressBar = document.getElementById('scroll-progress-bar');
 
@@ -56,8 +57,7 @@ const frameBitmaps = new Array(TOTAL_FRAMES + 1);
 const inFlightFrames = new Set();
 const remainingQueue = [];
 let loadedCount = 0;
-let priorityLoadedCount = 0;
-let priorityTotalCount = 1;
+let totalAssetsCount = TOTAL_FRAMES;
 let currentFrame = 1;
 let targetFrame = 1;
 let lastDrawnFrame = -1;
@@ -200,7 +200,7 @@ function resizeCanvas(force = false) {
   lastCanvasViewportW = displayWidth;
   lastCanvasViewportH = displayHeight;
 
-  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.25 : isTablet ? 1.35 : 1.5);
+  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.0 : isTablet ? 1.2 : 1.35);
   const targetWidth = Math.round(displayWidth * dpr);
   const targetHeight = Math.round(displayHeight * dpr);
 
@@ -269,14 +269,10 @@ function getRenderableFrame(index) {
   return null;
 }
 
-// 5. Load Single Frame with Generous Timeout & Pre-Decoded GPU ImageBitmap
-const FRAME_LOAD_TIMEOUT_MS = 12000;
+// 5. Load Single Frame with Retry, Generous Timeout & Pre-Decoded GPU ImageBitmap
+const FRAME_LOAD_TIMEOUT_MS = 20000;
 
-async function loadSingleFrame(index, isPriority = false) {
-  if (images[index]?.isReady) return frameBitmaps[index] || images[index];
-  if (inFlightFrames.has(index)) return null;
-  inFlightFrames.add(index);
-
+async function attemptLoadFrame(index, isPriority = false) {
   return new Promise((resolve) => {
     const img = new Image();
     img.decoding = 'async';
@@ -289,10 +285,6 @@ async function loadSingleFrame(index, isPriority = false) {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutId);
-      inFlightFrames.delete(index);
-      loadedCount++;
-      if (isPriority) priorityLoadedCount++;
-      updateLoaderProgress();
       resolve(result);
     };
 
@@ -324,53 +316,115 @@ async function loadSingleFrame(index, isPriority = false) {
   });
 }
 
-// 6. Update Loader UI (Generous 15s Timeout & Priority Keyframe Gate for Zero-Lag Playback)
-const LOADER_SAFETY_TIMEOUT_MS = 15000;
+async function loadSingleFrame(index, isPriority = false) {
+  if (images[index]?.isReady) return frameBitmaps[index] || images[index];
+  if (inFlightFrames.has(index)) return null;
+  inFlightFrames.add(index);
+
+  let result = await attemptLoadFrame(index, isPriority);
+  if (!result) {
+    result = await attemptLoadFrame(index, isPriority);
+  }
+
+  inFlightFrames.delete(index);
+  loadedCount++;
+  updateLoaderProgress();
+  return result;
+}
+
+// Preload and decode every <img> on the page (avatar, projects, and all 33 certificate thumbnails)
+async function preloadPageImage(imgEl) {
+  const src = imgEl.currentSrc || imgEl.src || imgEl.getAttribute('src');
+  if (!src) {
+    loadedCount++;
+    updateLoaderProgress();
+    return;
+  }
+
+  imgEl.loading = 'eager';
+  imgEl.decoding = 'async';
+
+  await new Promise((resolve) => {
+    if (imgEl.complete && imgEl.naturalWidth > 0) {
+      if (typeof imgEl.decode === 'function') {
+        imgEl.decode().catch(() => {}).finally(resolve);
+      } else {
+        resolve();
+      }
+      return;
+    }
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(finish, FRAME_LOAD_TIMEOUT_MS);
+
+    const pre = new Image();
+    pre.decoding = 'async';
+    pre.onload = async () => {
+      try {
+        if (typeof pre.decode === 'function') await pre.decode();
+      } catch {
+        // ignore
+      }
+      finish();
+    };
+    pre.onerror = finish;
+    pre.src = src;
+  });
+
+  loadedCount++;
+  updateLoaderProgress();
+}
+
+// 6. Update Loader UI (Wait for 100% Frames, Page Images & Fonts Before Revealing)
+const LOADER_SAFETY_TIMEOUT_MS = 120000;
 
 function hideLoader() {
   if (!isLoaderHidden && loader) {
+    if (loaderPercent) loaderPercent.textContent = '100%';
+    if (loaderBar) loaderBar.style.width = '100%';
+    if (loaderStatus) loaderStatus.textContent = 'EXPERIENCE READY';
     loader.classList.add('loaded');
     isLoaderHidden = true;
+    document.body.style.overflow = '';
+    updateScrollMetrics();
+    if (lenis && typeof lenis.start === 'function') lenis.start();
+    if (lenis && typeof lenis.resize === 'function') lenis.resize();
   }
 }
 
 function updateLoaderProgress() {
-  const percent = Math.min(100, Math.round((priorityLoadedCount / priorityTotalCount) * 100));
+  const percent = Math.min(100, Math.round((loadedCount / totalAssetsCount) * 100));
   if (loaderPercent) loaderPercent.textContent = `${percent}%`;
   if (loaderBar) loaderBar.style.width = `${percent}%`;
-}
-
-// Generous safety timeout so slower mobile connections finish preloading without hanging indefinitely
-setTimeout(hideLoader, LOADER_SAFETY_TIMEOUT_MS);
-
-// Boost background loading near user's active scroll position when scrubbing quickly
-function prioritizeFramesNear(centerIndex) {
-  if (remainingQueue.length === 0) return;
-  for (let offset = 6; offset >= -3; offset--) {
-    const idx = centerIndex + offset;
-    if (idx < 2 || idx > TOTAL_FRAMES || images[idx]?.isReady) continue;
-    const qPos = remainingQueue.indexOf(idx);
-    if (qPos > 0) {
-      remainingQueue.splice(qPos, 1);
-      remainingQueue.unshift(idx);
+  if (loaderStatus) {
+    if (percent < 80) {
+      loaderStatus.textContent = `LOADING 3D FRAMES (${Math.min(loadedCount, TOTAL_FRAMES)}/${TOTAL_FRAMES})`;
+    } else if (percent < 100) {
+      loaderStatus.textContent = 'DECODING CERTIFICATES & IMAGES';
+    } else {
+      loaderStatus.textContent = 'FINALIZING EXPERIENCE';
     }
   }
 }
 
-// 7. Progressive Concurrent Batch Preloading (Dense Keyframe Grid First, Background Fill Second)
-async function preloadFrames() {
-  // Step 1: Build dense priority queue (Frames 1..24 + every 4th keyframe across the timeline)
-  const priorityQueue = [1];
-  for (let i = 2; i <= 24; i++) {
-    priorityQueue.push(i);
-  }
-  for (let i = 28; i <= TOTAL_FRAMES; i += 4) {
-    if (!priorityQueue.includes(i)) priorityQueue.push(i);
-  }
-  priorityTotalCount = priorityQueue.length;
+// Emergency safety fallback only if a network request stalls for 120 seconds
+setTimeout(hideLoader, LOADER_SAFETY_TIMEOUT_MS);
 
-  // Immediately fetch & render Frame 1 first
-  priorityQueue.shift();
+// 7. Full Asset Preloader: 100% of Frames + All Images + WebFonts Before Dismissing Loader
+async function preloadFrames() {
+  document.body.style.overflow = 'hidden';
+  if (lenis && typeof lenis.stop === 'function') lenis.stop();
+
+  const pageImages = Array.from(document.querySelectorAll('img')).filter((img) => Boolean(img.getAttribute('src')));
+  totalAssetsCount = TOTAL_FRAMES + pageImages.length;
+
+  // Step 1: Immediately fetch & render Frame 1 first
   const firstFrame = await loadSingleFrame(1, true);
   if (firstFrame) {
     isFirstFrameReady = true;
@@ -378,40 +432,42 @@ async function preloadFrames() {
     drawFrame(firstFrame);
   }
 
+  // Step 2: Load remaining 239 frames in parallel HTTP/2 pool
+  const frameQueue = [];
+  for (let i = 2; i <= TOTAL_FRAMES; i += 2) frameQueue.push(i);
+  for (let i = 3; i <= TOTAL_FRAMES; i += 2) frameQueue.push(i);
+
   const isCompact = isTouchDevice() || window.innerWidth <= 1024;
-  const initialConcurrency = isCompact ? 6 : 12;
+  const frameConcurrency = isCompact ? 10 : 16;
 
-  const priorityWorkers = Array.from({ length: initialConcurrency }, async () => {
-    while (priorityQueue.length > 0) {
-      const frameIndex = priorityQueue.shift();
+  const frameWorkers = Array.from({ length: frameConcurrency }, async () => {
+    while (frameQueue.length > 0) {
+      const frameIndex = frameQueue.shift();
       if (frameIndex !== undefined && !images[frameIndex]?.isReady) {
-        await loadSingleFrame(frameIndex, true);
+        await loadSingleFrame(frameIndex, frameIndex <= 30);
       }
     }
   });
 
-  await Promise.all(priorityWorkers);
+  // Step 3: Load & decode ALL page images (avatar, projects, all 33 certificate thumbnails)
+  const imageQueue = [...pageImages];
+  const imageConcurrency = isCompact ? 6 : 10;
+  const imageWorkers = Array.from({ length: imageConcurrency }, async () => {
+    while (imageQueue.length > 0) {
+      const imgEl = imageQueue.shift();
+      if (imgEl) {
+        await preloadPageImage(imgEl);
+      }
+    }
+  });
+
+  // Wait for ALL 240 frames, ALL page images, and WebFonts before hiding loader
+  const fontsReady = document.fonts?.ready ? document.fonts.ready.catch(() => {}) : Promise.resolve();
+  await Promise.all([...frameWorkers, ...imageWorkers, fontsReady]);
+
+  // Brief yield so final decoded bitmap & layout settle before fade-out
+  await new Promise((r) => setTimeout(r, 120));
   hideLoader();
-
-  // Step 2: Fill remaining intermediate frames smoothly in background
-  for (let i = 2; i <= TOTAL_FRAMES; i++) {
-    if (!images[i]?.isReady) {
-      remainingQueue.push(i);
-    }
-  }
-
-  const backgroundConcurrency = isCompact ? 4 : 6;
-  const bgWorkers = Array.from({ length: backgroundConcurrency }, async () => {
-    while (remainingQueue.length > 0) {
-      const frameIndex = remainingQueue.shift();
-      if (frameIndex !== undefined && !images[frameIndex]?.isReady) {
-        await loadSingleFrame(frameIndex, false);
-        await new Promise((r) => setTimeout(r, isCompact ? 12 : 6));
-      }
-    }
-  });
-
-  await Promise.all(bgWorkers);
 }
 
 // 8. Animation & Render Loop with Zero Layout Thrash & Silky Flow
@@ -457,9 +513,6 @@ function render(time) {
   const roundedFrame = Math.round(clampedFrame);
 
   if (roundedFrame !== lastDrawnFrame || needsForcedRedraw) {
-    if (!images[roundedFrame]?.isReady) {
-      prioritizeFramesNear(roundedFrame);
-    }
     const frameSource = getRenderableFrame(roundedFrame);
     if (frameSource) {
       drawFrame(frameSource);
