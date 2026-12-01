@@ -1207,7 +1207,85 @@ contactForm?.addEventListener('submit', async (e) => {
   }
 });
 
-// 13. Dynamic Viewport, Orientation & Resize Handlers
+// 13. Mobile Testimonials Snap Carousel Controls & Pagination Dots
+function setupTestimonialsCarousel() {
+  const track = document.getElementById('testimonials-grid');
+  const dotsWrap = document.getElementById('testimonials-dots');
+  const counterEl = document.getElementById('testimonials-counter');
+  const prevBtn = document.getElementById('testimonials-prev');
+  const nextBtn = document.getElementById('testimonials-next');
+  if (!track || !dotsWrap) return;
+
+  const cards = Array.from(track.querySelectorAll('.testimonial-card'));
+  if (!cards.length) return;
+
+  dotsWrap.replaceChildren();
+  const dots = cards.map((_, idx) => {
+    const dot = document.createElement('button');
+    dot.type = 'button';
+    dot.className = idx === 0 ? 'testimonial-dot active' : 'testimonial-dot';
+    dot.setAttribute('aria-label', `View review ${idx + 1}`);
+    dot.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+    dot.addEventListener('click', () => {
+      goToReview(idx);
+    });
+    dotsWrap.appendChild(dot);
+    return dot;
+  });
+
+  let activeReviewIdx = 0;
+
+  function setActiveDot(idx) {
+    activeReviewIdx = Math.max(0, Math.min(cards.length - 1, idx));
+    dots.forEach((dot, i) => {
+      const isAct = i === activeReviewIdx;
+      dot.classList.toggle('active', isAct);
+      dot.setAttribute('aria-selected', String(isAct));
+    });
+    if (counterEl) {
+      counterEl.textContent = `${String(activeReviewIdx + 1).padStart(2, '0')} / ${String(cards.length).padStart(2, '0')}`;
+    }
+  }
+
+  function goToReview(idx) {
+    const clamped = Math.max(0, Math.min(cards.length - 1, idx));
+    const card = cards[clamped];
+    if (!card) return;
+    const targetLeft = clamped === 0 ? 0 : Math.max(0, card.offsetLeft - 2);
+    track.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    setActiveDot(clamped);
+  }
+
+  let scrollTicking = false;
+  track.addEventListener(
+    'scroll',
+    () => {
+      if (scrollTicking) return;
+      scrollTicking = true;
+      requestAnimationFrame(() => {
+        scrollTicking = false;
+        const firstCard = cards[0];
+        const gap = cards[1] ? cards[1].offsetLeft - (firstCard.offsetLeft + firstCard.offsetWidth) : 14;
+        const step = Math.max(1, firstCard.offsetWidth + Math.max(0, gap));
+        const idx = Math.round(track.scrollLeft / step);
+        if (idx !== activeReviewIdx) {
+          setActiveDot(idx);
+        }
+      });
+    },
+    { passive: true }
+  );
+
+  prevBtn?.addEventListener('click', () => {
+    goToReview(activeReviewIdx - 1 < 0 ? cards.length - 1 : activeReviewIdx - 1);
+  });
+
+  nextBtn?.addEventListener('click', () => {
+    goToReview((activeReviewIdx + 1) % cards.length);
+  });
+}
+
+// 14. Dynamic Viewport, Orientation & Resize Handlers
 let resizeDebounceTimer;
 function handleResize() {
   clearTimeout(resizeDebounceTimer);
@@ -1233,6 +1311,7 @@ window.addEventListener('orientationchange', () => {
 
 function initPortfolio() {
   resizeCanvas(true);
+  setupTestimonialsCarousel();
   updateScrollMetrics();
   preloadFrames();
   requestAnimationFrame(render);
