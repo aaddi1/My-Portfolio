@@ -165,12 +165,11 @@ All visual designs, 3D frame sequences, shader programs, layout frameworks, and 
 <div align="center">
 
 **Aryan Sharma** &bull; 3D Designer &amp; Creative Engineer  
-📍 *Tundla, Uttar Pradesh 283204, India (Available Worldwide &bull; Remote)*
+📍 *India (Available Worldwide &bull; Remote)*
 
 | Platform | Direct Link |
 | :--- | :--- |
 | 📧 **Email** | [aaddisharmarkczw@gmail.com](mailto:aaddisharmarkczw@gmail.com) |
-| 📱 **Phone** | [+91 97286 24010](tel:+919728624010) |
 | 💼 **LinkedIn** | [linkedin.com/in/aryan-sharma11](https://www.linkedin.com/in/aryan-sharma11/) |
 | 💻 **GitHub** | [github.com/aaddi1](https://github.com/aaddi1) |
 | 🐦 **X (Twitter)** | [@aryan56710](https://x.com/aryan56710) |

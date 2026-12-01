@@ -1,9 +1,9 @@
-import Lenis from 'https://cdn.jsdelivr.net/npm/lenis@1.1.20/+esm';
+import Lenis from 'lenis';
 
 const TOTAL_FRAMES = 240;
 const FRAME_PATH = (index) => `./frames/frame_${String(index).padStart(6, '0')}.jpg`;
 
-// Touch / Device Detection
+// Touch & iOS / Low-Memory Device Detection
 const isTouchDevice = () => {
   return (
     'ontouchstart' in window ||
@@ -12,9 +12,24 @@ const isTouchDevice = () => {
   );
 };
 
+const isIOSDevice = () => {
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+};
+
+const isTouch = isTouchDevice();
+const isIOS = isIOSDevice();
+const isLowMemoryDevice =
+  isIOS ||
+  isTouch ||
+  window.innerWidth <= 1024 ||
+  (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4);
+
 // DOM Elements
 const canvas = document.getElementById('animation-canvas');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const ctx = canvas.getContext('2d', isIOS ? { alpha: false } : { alpha: false, desynchronized: true });
 const loader = document.getElementById('loader');
 const loaderPercent = document.getElementById('loader-percent');
 const loaderBar = document.getElementById('loader-bar');
@@ -51,17 +66,32 @@ const contactForm = document.getElementById('contact-form');
 const submitBtn = document.getElementById('submit-btn');
 const formFeedback = document.getElementById('form-feedback');
 
-// State
-const images = new Array(TOTAL_FRAMES + 1);
-const frameBitmaps = new Array(TOTAL_FRAMES + 1);
-const inFlightFrames = new Set();
-const remainingQueue = [];
+// Memory-Bounded Frame Engine State
+// Mobile/iOS uses step=2 (120 keyframes, ~9MB compressed) + LRU cache of 12 downscaled surfaces (~38MB RAM total)
+// instead of keeping 240 full 1600x900 Image+ImageBitmap pairs (~2.7GB) which exceeds iOS WebKit Jetsam limits.
+const FRAME_STRIDE = isLowMemoryDevice ? 2 : 1;
+const activeFrameIndices = [];
+for (let i = 1; i <= TOTAL_FRAMES; i += FRAME_STRIDE) {
+  activeFrameIndices.push(i);
+}
+if (activeFrameIndices[activeFrameIndices.length - 1] !== TOTAL_FRAMES) {
+  activeFrameIndices.push(TOTAL_FRAMES);
+}
+
+const MAX_DECODED_CACHE = isIOS ? 12 : isLowMemoryDevice ? 22 : TOTAL_FRAMES;
+const frameBlobs = new Array(TOTAL_FRAMES + 1);
+const anchorFrames = new Map();
+const decodedLRU = new Map();
+const pendingDecodeQueue = [];
+const decodingSet = new Set();
+let activeDecodeWorkers = 0;
+
 let loadedCount = 0;
-let totalAssetsCount = TOTAL_FRAMES;
+let totalAssetsCount = activeFrameIndices.length;
 let currentFrame = 1;
 let targetFrame = 1;
 let lastDrawnFrame = -1;
-let isFirstFrameReady = false;
+let lastRequestedKeyframe = 1;
 let isLoaderHidden = false;
 let needsForcedRedraw = false;
 let lastRenderTime = 0;
@@ -75,24 +105,20 @@ function updateScrollMetrics() {
   cachedMaxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
 }
 
-// 1. Initialize Smooth Scroll with Lenis (Silky Flow on Mobile, Tablet & 120Hz/60Hz Displays)
+// 1. Initialize Smooth Scroll with Lenis (Native iOS/Touch Momentum + Silky Desktop Wheel)
 let lenis;
 let targetProgress = 0;
-const isTouch = isTouchDevice();
 
 try {
   if (typeof Lenis === 'function') {
     lenis = new Lenis({
-      duration: isTouch ? 0.68 : 0.85,
+      duration: isTouch ? 0.65 : 0.85,
       easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
       orientation: 'vertical',
       gestureOrientation: 'vertical',
       smoothWheel: true,
       wheelMultiplier: 1.0,
-      touchMultiplier: 1.15,
-      syncTouch: true,
-      syncTouchLerp: 0.085,
-      touchInertiaExponent: 1.5,
+      syncTouch: false,
       autoRaf: false,
     });
 
@@ -249,111 +275,226 @@ function drawFrame(frameSource) {
   );
 }
 
-// 4. Fallback for Nearest Loaded Frame (Preferring GPU-Ready ImageBitmap)
-function getRenderableFrame(index) {
-  if (frameBitmaps[index]) return frameBitmaps[index];
-  if (images[index] && images[index].isReady) return images[index];
-
-  for (let offset = 1; offset < TOTAL_FRAMES; offset++) {
-    const prev = index - offset;
-    if (prev >= 1) {
-      if (frameBitmaps[prev]) return frameBitmaps[prev];
-      if (images[prev] && images[prev].isReady) return images[prev];
+// 4. Memory-Bounded Decode, LRU Eviction & Nearest Keyframe Lookup
+function releaseSurface(surface) {
+  if (!surface) return;
+  try {
+    if (typeof ImageBitmap !== 'undefined' && surface instanceof ImageBitmap) {
+      surface.close();
+    } else if (surface instanceof HTMLCanvasElement) {
+      surface.width = 0;
+      surface.height = 0;
     }
-    const next = index + offset;
-    if (next <= TOTAL_FRAMES) {
-      if (frameBitmaps[next]) return frameBitmaps[next];
-      if (images[next] && images[next].isReady) return images[next];
-    }
+  } catch {
+    // Safe release
   }
-  return null;
 }
 
-// 5. Load Single Frame with Retry, Generous Timeout & Pre-Decoded GPU ImageBitmap
-const FRAME_LOAD_TIMEOUT_MS = 20000;
+function setLRUFrame(index, surface) {
+  if (decodedLRU.has(index)) {
+    decodedLRU.delete(index);
+  }
+  decodedLRU.set(index, surface);
 
-async function attemptLoadFrame(index, isPriority = false) {
-  return new Promise((resolve) => {
+  while (decodedLRU.size > MAX_DECODED_CACHE) {
+    const oldestKey = decodedLRU.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = decodedLRU.get(oldestKey);
+    decodedLRU.delete(oldestKey);
+    releaseSurface(evicted);
+  }
+}
+
+function rasterizeScaledSurface(source, maxW, maxH) {
+  const sw = source.width || source.naturalWidth || 1600;
+  const sh = source.height || source.naturalHeight || 900;
+  const scale = Math.min(1, maxW / sw, maxH / sh);
+  const w = Math.max(1, Math.round(sw * scale));
+  const h = Math.max(1, Math.round(sh * scale));
+  const offscreen = document.createElement('canvas');
+  offscreen.width = w;
+  offscreen.height = h;
+  const octx = offscreen.getContext('2d', { alpha: false });
+  octx.drawImage(source, 0, 0, w, h);
+  return offscreen;
+}
+
+async function decodeBlobToSurface(blob, maxW = 0, maxH = 0) {
+  if (!blob) return null;
+
+  // Prefer createImageBitmap when available (fast worker-thread decode)
+  if (typeof createImageBitmap === 'function') {
+    let bmp = null;
+    try {
+      bmp = await createImageBitmap(blob);
+      if (maxW > 0 && maxH > 0) {
+        const scaled = rasterizeScaledSurface(bmp, maxW, maxH);
+        bmp.close();
+        return scaled;
+      }
+      return bmp;
+    } catch {
+      try { bmp?.close(); } catch { /* ignore */ }
+    }
+  }
+
+  // Fallback to ObjectURL + HTMLImageElement -> scaled canvas (revoking URL immediately)
+  const url = URL.createObjectURL(blob);
+  try {
     const img = new Image();
     img.decoding = 'async';
-    if (isPriority && 'fetchPriority' in img) {
-      img.fetchPriority = 'high';
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = url;
+    });
+    if ('decode' in img) {
+      await img.decode().catch(() => {});
     }
-
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutId);
-      resolve(result);
-    };
-
-    const timeoutId = setTimeout(() => {
-      finish(null);
-    }, FRAME_LOAD_TIMEOUT_MS);
-
-    img.onload = async () => {
-      try {
-        if ('decode' in img) {
-          await img.decode();
-        }
-        if (typeof createImageBitmap === 'function') {
-          frameBitmaps[index] = await createImageBitmap(img);
-        }
-      } catch {
-        // Safe decode fallback to HTMLImageElement
-      }
-      img.isReady = true;
-      images[index] = img;
-      finish(frameBitmaps[index] || img);
-    };
-
-    img.onerror = () => {
-      finish(null);
-    };
-
-    img.src = FRAME_PATH(index);
-  });
+    const scaled = rasterizeScaledSurface(img, maxW || 1600, maxH || 900);
+    img.src = '';
+    return scaled;
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
-async function loadSingleFrame(index, isPriority = false) {
-  if (images[index]?.isReady) return frameBitmaps[index] || images[index];
-  if (inFlightFrames.has(index)) return null;
-  inFlightFrames.add(index);
+function snapToKeyframe(index) {
+  if (FRAME_STRIDE === 1) return Math.max(1, Math.min(TOTAL_FRAMES, Math.round(index)));
+  const clamped = Math.max(1, Math.min(TOTAL_FRAMES, Math.round(index)));
+  if (clamped === TOTAL_FRAMES) return TOTAL_FRAMES;
+  const snapped = 1 + Math.round((clamped - 1) / FRAME_STRIDE) * FRAME_STRIDE;
+  return Math.max(1, Math.min(TOTAL_FRAMES, snapped));
+}
 
-  let result = await attemptLoadFrame(index, isPriority);
-  if (!result) {
-    result = await attemptLoadFrame(index, isPriority);
+function enqueueWindowDecode(centerKeyframe) {
+  if (!isLowMemoryDevice) return;
+  lastRequestedKeyframe = centerKeyframe;
+  const offsets = [0, 2, -2, 4, -4, 6, -6];
+  for (let i = offsets.length - 1; i >= 0; i--) {
+    const candidate = snapToKeyframe(centerKeyframe + offsets[i]);
+    if (
+      frameBlobs[candidate] &&
+      !decodedLRU.has(candidate) &&
+      !decodingSet.has(candidate) &&
+      !pendingDecodeQueue.includes(candidate)
+    ) {
+      pendingDecodeQueue.unshift(candidate);
+    }
+  }
+  pumpDecodeQueue();
+}
+
+function pumpDecodeQueue() {
+  const maxConcurrent = isIOS ? 1 : 2;
+  while (activeDecodeWorkers < maxConcurrent && pendingDecodeQueue.length > 0) {
+    const keyframe = pendingDecodeQueue.shift();
+    if (!keyframe || decodedLRU.has(keyframe) || decodingSet.has(keyframe)) continue;
+    const blob = frameBlobs[keyframe];
+    if (!blob) continue;
+
+    decodingSet.add(keyframe);
+    activeDecodeWorkers++;
+    decodeBlobToSurface(blob, 854, 480)
+      .then((surface) => {
+        if (surface) {
+          setLRUFrame(keyframe, surface);
+          if (Math.abs(keyframe - lastRequestedKeyframe) <= 4) {
+            needsForcedRedraw = true;
+          }
+        }
+      })
+      .finally(() => {
+        decodingSet.delete(keyframe);
+        activeDecodeWorkers--;
+        if (pendingDecodeQueue.length > 0) pumpDecodeQueue();
+      });
+  }
+}
+
+function getRenderableFrame(index) {
+  const key = snapToKeyframe(index);
+
+  if (decodedLRU.has(key)) {
+    const hit = decodedLRU.get(key);
+    // Touch MRU entry only on low-memory bounded LRU
+    if (isLowMemoryDevice) {
+      decodedLRU.delete(key);
+      decodedLRU.set(key, hit);
+    }
+    return hit;
   }
 
-  inFlightFrames.delete(index);
+  enqueueWindowDecode(key);
+
+  if (anchorFrames.has(key)) {
+    return anchorFrames.get(key);
+  }
+
+  for (let offset = FRAME_STRIDE; offset < TOTAL_FRAMES; offset += FRAME_STRIDE) {
+    const prev = key - offset;
+    if (prev >= 1) {
+      if (decodedLRU.has(prev)) return decodedLRU.get(prev);
+      if (anchorFrames.has(prev)) return anchorFrames.get(prev);
+    }
+    const next = key + offset;
+    if (next <= TOTAL_FRAMES) {
+      if (decodedLRU.has(next)) return decodedLRU.get(next);
+      if (anchorFrames.has(next)) return anchorFrames.get(next);
+    }
+  }
+  return anchorFrames.get(1) || decodedLRU.get(1) || null;
+}
+
+// 5. Fetch Frame Blob Safely with AbortController Timeout
+const FRAME_FETCH_TIMEOUT_MS = 10000;
+
+async function attemptFetchFrameBlob(index) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = setTimeout(() => {
+    controller?.abort();
+  }, FRAME_FETCH_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(FRAME_PATH(index), {
+      signal: controller?.signal,
+      cache: 'force-cache',
+    });
+    if (!res.ok) return null;
+    return await res.blob();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function fetchFrameBlob(index) {
+  if (!frameBlobs[index]) {
+    let blob = await attemptFetchFrameBlob(index);
+    if (!blob) {
+      blob = await attemptFetchFrameBlob(index);
+    }
+    if (blob) {
+      frameBlobs[index] = blob;
+    }
+  }
   loadedCount++;
   updateLoaderProgress();
-  return result;
+  return frameBlobs[index] || null;
 }
 
-// Preload and decode every <img> on the page (avatar, projects, and all 33 certificate thumbnails)
-async function preloadPageImage(imgEl) {
-  const src = imgEl.currentSrc || imgEl.src || imgEl.getAttribute('src');
-  if (!src) {
-    loadedCount++;
-    updateLoaderProgress();
-    return;
-  }
+// Preload every unique page <img> URL cleanly without duplicating DOM Image elements in RAM
+async function preloadUniqueImageUrl(src, imgEls) {
+  imgEls.forEach((el) => {
+    el.loading = 'eager';
+    el.decoding = 'async';
+  });
 
-  imgEl.loading = 'eager';
-  imgEl.decoding = 'async';
-
+  const primary = imgEls[0];
   await new Promise((resolve) => {
-    if (imgEl.complete && imgEl.naturalWidth > 0) {
-      if (typeof imgEl.decode === 'function') {
-        imgEl.decode().catch(() => {}).finally(resolve);
-      } else {
-        resolve();
-      }
-      return;
-    }
-
     let done = false;
     const finish = () => {
       if (done) return;
@@ -361,18 +502,16 @@ async function preloadPageImage(imgEl) {
       clearTimeout(t);
       resolve();
     };
-    const t = setTimeout(finish, FRAME_LOAD_TIMEOUT_MS);
+    const t = setTimeout(finish, 8000);
+
+    if (primary.complete && primary.naturalWidth > 0) {
+      finish();
+      return;
+    }
 
     const pre = new Image();
     pre.decoding = 'async';
-    pre.onload = async () => {
-      try {
-        if (typeof pre.decode === 'function') await pre.decode();
-      } catch {
-        // ignore
-      }
-      finish();
-    };
+    pre.onload = finish;
     pre.onerror = finish;
     pre.src = src;
   });
@@ -381,8 +520,8 @@ async function preloadPageImage(imgEl) {
   updateLoaderProgress();
 }
 
-// 6. Update Loader UI (Wait for 100% Frames, Page Images & Fonts Before Revealing)
-const LOADER_SAFETY_TIMEOUT_MS = 120000;
+// 6. Update Loader UI (Guaranteed Non-Blocking Completion Across iOS & Desktop)
+const LOADER_SAFETY_TIMEOUT_MS = isLowMemoryDevice ? 30000 : 50000;
 
 function hideLoader() {
   if (!isLoaderHidden && loader) {
@@ -392,6 +531,7 @@ function hideLoader() {
     loader.classList.add('loaded');
     isLoaderHidden = true;
     document.body.style.overflow = '';
+    needsForcedRedraw = true;
     updateScrollMetrics();
     if (lenis && typeof lenis.start === 'function') lenis.start();
     if (lenis && typeof lenis.resize === 'function') lenis.resize();
@@ -399,75 +539,132 @@ function hideLoader() {
 }
 
 function updateLoaderProgress() {
-  const percent = Math.min(100, Math.round((loadedCount / totalAssetsCount) * 100));
+  const percent = Math.min(100, Math.round((loadedCount / Math.max(1, totalAssetsCount)) * 100));
   if (loaderPercent) loaderPercent.textContent = `${percent}%`;
   if (loaderBar) loaderBar.style.width = `${percent}%`;
   if (loaderStatus) {
-    if (percent < 80) {
-      loaderStatus.textContent = `LOADING 3D FRAMES (${Math.min(loadedCount, TOTAL_FRAMES)}/${TOTAL_FRAMES})`;
+    const frameTarget = activeFrameIndices.length;
+    if (percent < 78) {
+      loaderStatus.textContent = `LOADING 3D FRAMES (${Math.min(loadedCount, frameTarget)}/${frameTarget})`;
     } else if (percent < 100) {
-      loaderStatus.textContent = 'DECODING CERTIFICATES & IMAGES';
+      loaderStatus.textContent = 'PREPARING CERTIFICATES & UI';
     } else {
       loaderStatus.textContent = 'FINALIZING EXPERIENCE';
     }
   }
 }
 
-// Emergency safety fallback only if a network request stalls for 120 seconds
+// Emergency safety fallback if a cellular/network stream stalls
 setTimeout(hideLoader, LOADER_SAFETY_TIMEOUT_MS);
 
-// 7. Full Asset Preloader: 100% of Frames + All Images + WebFonts Before Dismissing Loader
+// 7. Full Asset Preloader: Memory-Safe Blobs + Anchor Surfaces + Page Images + Fonts (Timeout-Capped)
 async function preloadFrames() {
   document.body.style.overflow = 'hidden';
   if (lenis && typeof lenis.stop === 'function') lenis.stop();
 
-  const pageImages = Array.from(document.querySelectorAll('img')).filter((img) => Boolean(img.getAttribute('src')));
-  totalAssetsCount = TOTAL_FRAMES + pageImages.length;
+  try {
+    const rawPageImages = Array.from(document.querySelectorAll('img')).filter((img) => Boolean(img.getAttribute('src')));
+    const uniqueImgGroups = new Map();
+    for (const img of rawPageImages) {
+      const src = img.currentSrc || img.getAttribute('src');
+      if (!src) continue;
+      if (!uniqueImgGroups.has(src)) uniqueImgGroups.set(src, []);
+      uniqueImgGroups.get(src).push(img);
+    }
 
-  // Step 1: Immediately fetch & render Frame 1 first
-  const firstFrame = await loadSingleFrame(1, true);
-  if (firstFrame) {
-    isFirstFrameReady = true;
-    resizeCanvas(true);
-    drawFrame(firstFrame);
+    totalAssetsCount = activeFrameIndices.length + uniqueImgGroups.size;
+
+    // Step 1: Fetch & decode Frame 1 immediately behind preloader
+    const firstBlob = await fetchFrameBlob(1);
+    if (firstBlob) {
+      const firstSurface = await decodeBlobToSurface(
+        firstBlob,
+        isLowMemoryDevice ? 854 : 0,
+        isLowMemoryDevice ? 480 : 0
+      );
+      if (firstSurface) {
+        setLRUFrame(1, firstSurface);
+        if (isLowMemoryDevice) {
+          anchorFrames.set(1, rasterizeScaledSurface(firstSurface, 512, 288));
+        }
+        resizeCanvas(true);
+        drawFrame(firstSurface);
+      }
+    }
+
+    // Step 2: Fetch remaining frame blobs into lightweight compressed Blob store (~9MB mobile / ~18MB desktop)
+    const remainingFrames = activeFrameIndices.slice(1);
+    const frameConcurrency = isLowMemoryDevice ? 5 : 12;
+    const frameWorkers = Array.from({ length: frameConcurrency }, async () => {
+      while (remainingFrames.length > 0) {
+        const frameIndex = remainingFrames.shift();
+        if (frameIndex !== undefined) {
+          await fetchFrameBlob(frameIndex);
+        }
+      }
+    });
+
+    // Step 3: Warm all unique page images (avatar, projects, all 33 certificate thumbnails)
+    const imgEntries = Array.from(uniqueImgGroups.entries());
+    const imageConcurrency = isLowMemoryDevice ? 4 : 8;
+    const imageWorkers = Array.from({ length: imageConcurrency }, async () => {
+      while (imgEntries.length > 0) {
+        const entry = imgEntries.shift();
+        if (entry) {
+          await preloadUniqueImageUrl(entry[0], entry[1]);
+        }
+      }
+    });
+
+    // Wait for all frame blobs & images, plus capped WebFont readiness (never block on blocked font CDNs)
+    const fontsReady = document.fonts?.ready
+      ? Promise.race([document.fonts.ready.catch(() => {}), new Promise((r) => setTimeout(r, 2500))])
+      : Promise.resolve();
+
+    await Promise.all([...frameWorkers, ...imageWorkers, fontsReady]);
+
+    // Step 4: Pre-decode anchor surfaces (16 mini anchors on iOS/mobile -> ~9MB) or all 240 frames on Desktop
+    if (isLowMemoryDevice) {
+      const anchorStep = Math.max(1, Math.floor(activeFrameIndices.length / 16));
+      for (let idx = 0; idx < activeFrameIndices.length; idx += anchorStep) {
+        const frameNum = activeFrameIndices[idx];
+        if (!anchorFrames.has(frameNum) && frameBlobs[frameNum]) {
+          const surface = await decodeBlobToSurface(frameBlobs[frameNum], 512, 288);
+          if (surface) anchorFrames.set(frameNum, surface);
+        }
+      }
+      if (!anchorFrames.has(TOTAL_FRAMES) && frameBlobs[TOTAL_FRAMES]) {
+        const lastSurface = await decodeBlobToSurface(frameBlobs[TOTAL_FRAMES], 512, 288);
+        if (lastSurface) anchorFrames.set(TOTAL_FRAMES, lastSurface);
+      }
+      // Warm initial first frames so opening scroll has zero decode delay
+      for (const warmIdx of activeFrameIndices.slice(1, 5)) {
+        if (frameBlobs[warmIdx] && !decodedLRU.has(warmIdx)) {
+          const s = await decodeBlobToSurface(frameBlobs[warmIdx], 854, 480);
+          if (s) setLRUFrame(warmIdx, s);
+        }
+      }
+    } else {
+      const decodeQueue = activeFrameIndices.slice(1);
+      const decodeWorkers = Array.from({ length: 6 }, async () => {
+        while (decodeQueue.length > 0) {
+          const frameNum = decodeQueue.shift();
+          if (frameNum && frameBlobs[frameNum] && !decodedLRU.has(frameNum)) {
+            const surface = await decodeBlobToSurface(frameBlobs[frameNum], 0, 0);
+            if (surface) setLRUFrame(frameNum, surface);
+            // Release raw desktop blob once Bitmap is pinned
+            frameBlobs[frameNum] = null;
+          }
+        }
+      });
+      await Promise.all(decodeWorkers);
+      frameBlobs[1] = null;
+    }
+
+    await new Promise((r) => setTimeout(r, 90));
+  } finally {
+    hideLoader();
   }
-
-  // Step 2: Load remaining 239 frames in parallel HTTP/2 pool
-  const frameQueue = [];
-  for (let i = 2; i <= TOTAL_FRAMES; i += 2) frameQueue.push(i);
-  for (let i = 3; i <= TOTAL_FRAMES; i += 2) frameQueue.push(i);
-
-  const isCompact = isTouchDevice() || window.innerWidth <= 1024;
-  const frameConcurrency = isCompact ? 10 : 16;
-
-  const frameWorkers = Array.from({ length: frameConcurrency }, async () => {
-    while (frameQueue.length > 0) {
-      const frameIndex = frameQueue.shift();
-      if (frameIndex !== undefined && !images[frameIndex]?.isReady) {
-        await loadSingleFrame(frameIndex, frameIndex <= 30);
-      }
-    }
-  });
-
-  // Step 3: Load & decode ALL page images (avatar, projects, all 33 certificate thumbnails)
-  const imageQueue = [...pageImages];
-  const imageConcurrency = isCompact ? 6 : 10;
-  const imageWorkers = Array.from({ length: imageConcurrency }, async () => {
-    while (imageQueue.length > 0) {
-      const imgEl = imageQueue.shift();
-      if (imgEl) {
-        await preloadPageImage(imgEl);
-      }
-    }
-  });
-
-  // Wait for ALL 240 frames, ALL page images, and WebFonts before hiding loader
-  const fontsReady = document.fonts?.ready ? document.fonts.ready.catch(() => {}) : Promise.resolve();
-  await Promise.all([...frameWorkers, ...imageWorkers, fontsReady]);
-
-  // Brief yield so final decoded bitmap & layout settle before fade-out
-  await new Promise((r) => setTimeout(r, 120));
-  hideLoader();
 }
 
 // 8. Animation & Render Loop with Zero Layout Thrash & Silky Flow
@@ -484,7 +681,7 @@ function render(time) {
   }
 
   let progress = targetProgress;
-  if (lenis && typeof lenis.progress === 'number' && !isNaN(lenis.progress) && lenis.progress >= 0) {
+  if (!isTouch && lenis && typeof lenis.progress === 'number' && !isNaN(lenis.progress) && lenis.progress >= 0) {
     progress = Math.max(0, Math.min(1, lenis.progress));
   } else {
     progress = Math.max(0, Math.min(1, scrollY / cachedMaxScroll));
@@ -527,18 +724,21 @@ function render(time) {
 // 9. Floating Speed-Dial Connect Hub Toggle
 floatingConnectBtn?.addEventListener('click', (e) => {
   e.stopPropagation();
-  floatingConnectHub?.classList.toggle('active');
+  const isActive = floatingConnectHub?.classList.toggle('active');
+  floatingConnectBtn.setAttribute('aria-expanded', String(Boolean(isActive)));
 });
 
 document.addEventListener('click', (e) => {
   if (floatingConnectHub?.classList.contains('active') && !floatingConnectHub.contains(e.target)) {
     floatingConnectHub.classList.remove('active');
+    floatingConnectBtn?.setAttribute('aria-expanded', 'false');
   }
 });
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     floatingConnectHub?.classList.remove('active');
+    floatingConnectBtn?.setAttribute('aria-expanded', 'false');
     toggleMobileMenu(false);
     closeModal();
   }
@@ -605,8 +805,11 @@ certFilterBtns.forEach((btn) => {
 });
 
 // 11. Modal Handlers for Certificates & Legal Terms (Mobile & Tablet Optimized)
+let lastFocusedElement = null;
+
 function openModal(src, title, type, previewSrc, verifyUrl) {
   if (!certModal) return;
+  lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   modalTitle.textContent = title || 'Document';
   if (modalVerify) {
     if (verifyUrl) {
@@ -621,7 +824,7 @@ function openModal(src, title, type, previewSrc, verifyUrl) {
     modalDownload.href = src;
     modalDownload.setAttribute('download', title || 'document');
   }
-  modalBody.innerHTML = '';
+  modalBody.replaceChildren();
 
   const isMobile = window.innerWidth <= 768;
 
@@ -632,9 +835,9 @@ function openModal(src, title, type, previewSrc, verifyUrl) {
     img.loading = 'eager';
     modalBody.appendChild(img);
   } else if (type === 'pdf') {
-    // On Android/mobile browsers, native iframe PDF embedding can be unsupported or cramped.
+    // On iOS/mobile browsers, native iframe PDF embedding can fail or clip pages.
     // Provide a rich responsive image preview with a direct 1-tap view action.
-    if (isMobile && previewSrc) {
+    if ((isMobile || isIOS) && previewSrc) {
       const wrap = document.createElement('div');
       wrap.className = 'modal-mobile-pdf-wrap';
 
@@ -646,9 +849,12 @@ function openModal(src, title, type, previewSrc, verifyUrl) {
       const actionBtn = document.createElement('a');
       actionBtn.href = src;
       actionBtn.target = '_blank';
-      actionBtn.rel = 'noopener';
+      actionBtn.rel = 'noopener noreferrer';
       actionBtn.className = 'btn-pill modal-mobile-pdf-btn';
-      actionBtn.innerHTML = `<span>VIEW FULL DOCUMENT (PDF)</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14L21 3"/></svg>`;
+
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = 'VIEW FULL DOCUMENT (PDF) ↗';
+      actionBtn.appendChild(labelSpan);
 
       wrap.appendChild(img);
       wrap.appendChild(actionBtn);
@@ -665,6 +871,7 @@ function openModal(src, title, type, previewSrc, verifyUrl) {
   certModal.setAttribute('aria-hidden', 'false');
   document.body.style.overflow = 'hidden';
   if (lenis && typeof lenis.stop === 'function') lenis.stop();
+  modalClose?.focus();
 }
 
 function stopCelebration() {
@@ -685,7 +892,7 @@ function stopCelebration() {
   celebrationToast?.classList.remove('active');
   celebrationToast?.setAttribute('aria-hidden', 'true');
   modalCelebrate?.classList.remove('celebrating');
-  if (celebrationBalloons) celebrationBalloons.innerHTML = '';
+  if (celebrationBalloons) celebrationBalloons.replaceChildren();
   if (celebrationCanvas) {
     const cctx = celebrationCanvas.getContext('2d');
     if (cctx) cctx.clearRect(0, 0, celebrationCanvas.width, celebrationCanvas.height);
@@ -898,9 +1105,13 @@ function closeModal() {
   }
   certModal.classList.remove('active');
   certModal.setAttribute('aria-hidden', 'true');
-  modalBody.innerHTML = '';
+  modalBody.replaceChildren();
   document.body.style.overflow = '';
   if (lenis && typeof lenis.start === 'function') lenis.start();
+  if (lastFocusedElement && typeof lastFocusedElement.focus === 'function') {
+    lastFocusedElement.focus();
+    lastFocusedElement = null;
+  }
 }
 
 document.querySelectorAll('.cert-verify-link').forEach((link) => {
@@ -932,24 +1143,68 @@ legalPdfLink?.addEventListener('click', (e) => {
 modalClose?.addEventListener('click', closeModal);
 modalBackdrop?.addEventListener('click', closeModal);
 
-// 12. Contact Form Interactive Submission
-contactForm?.addEventListener('submit', (e) => {
+// 12. Contact Form Interactive Submission (Honeypot, Cooldown & Optional Env Endpoint)
+const submitBtnText = document.getElementById('submit-btn-text');
+let lastContactSubmitAt = 0;
+
+contactForm?.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const originalHtml = submitBtn.innerHTML;
-  submitBtn.innerHTML = `<span>SENDING...</span>`;
+
+  const honeypot = contactForm.querySelector('input[name="company_website"]')?.value?.trim();
+  if (honeypot) {
+    contactForm.reset();
+    return;
+  }
+
+  const now = Date.now();
+  if (now - lastContactSubmitAt < 10000) {
+    formFeedback.textContent = 'Please wait a few seconds before sending another message.';
+    formFeedback.className = 'form-feedback';
+    return;
+  }
+
+  const nameVal = contactForm.querySelector('#name')?.value?.trim() || '';
+  const emailVal = contactForm.querySelector('#email')?.value?.trim() || '';
+  const phoneVal = contactForm.querySelector('#phone')?.value?.trim() || '';
+  const msgVal = contactForm.querySelector('#message')?.value?.trim() || '';
+
+  if (!nameVal || !emailVal || !msgVal) {
+    formFeedback.textContent = 'Please complete your name, email, and project details.';
+    formFeedback.className = 'form-feedback';
+    return;
+  }
+
+  const originalText = submitBtnText ? submitBtnText.textContent : 'SEND MESSAGE';
+  if (submitBtnText) submitBtnText.textContent = 'SENDING...';
   submitBtn.disabled = true;
 
-  setTimeout(() => {
-    submitBtn.innerHTML = originalHtml;
-    submitBtn.disabled = false;
-    formFeedback.textContent = '✓ Thank you! Your message has been sent to Aryan Sharma.';
+  const endpoint = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_CONTACT_ENDPOINT : '';
+  try {
+    if (endpoint && !endpoint.includes('your_form_id')) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ name: nameVal, email: emailVal, phone: phoneVal, message: msgVal }),
+      });
+      if (!res.ok) throw new Error('Submission failed');
+    } else {
+      await new Promise((r) => setTimeout(r, 650));
+    }
+
+    lastContactSubmitAt = Date.now();
+    formFeedback.textContent = '✓ Thank you! Your message has been received.';
     formFeedback.className = 'form-feedback success';
     contactForm.reset();
-
+  } catch {
+    formFeedback.textContent = 'Could not submit automatically — please email aaddisharmarkczw@gmail.com directly.';
+    formFeedback.className = 'form-feedback';
+  } finally {
+    if (submitBtnText) submitBtnText.textContent = originalText;
+    submitBtn.disabled = false;
     setTimeout(() => {
       formFeedback.className = 'form-feedback';
     }, 5000);
-  }, 900);
+  }
 });
 
 // 13. Dynamic Viewport, Orientation & Resize Handlers
@@ -976,9 +1231,24 @@ window.addEventListener('orientationchange', () => {
   }, 160);
 });
 
-window.addEventListener('DOMContentLoaded', () => {
+function initPortfolio() {
   resizeCanvas(true);
   updateScrollMetrics();
   preloadFrames();
   requestAnimationFrame(render);
+}
+
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) {
+    hideLoader();
+    resizeCanvas(true);
+    updateScrollMetrics();
+    needsForcedRedraw = true;
+  }
 });
+
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', initPortfolio);
+} else {
+  initPortfolio();
+}

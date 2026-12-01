@@ -1,5 +1,8 @@
-node_modules
+node_modules/
 .DS_Store
-dist
+dist/
+.next/
+out/
 .env
-.env.local
+.env.*
+!.env.example

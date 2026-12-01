@@ -52,10 +52,13 @@
 html {
   scroll-behavior: smooth;
   height: 100%;
+  overflow-x: clip;
+  max-width: 100%;
 }
 
 body {
   width: 100%;
+  max-width: 100%;
   min-height: 100%;
   min-height: 100dvh;
   background-color: var(--bg-primary);
@@ -63,10 +66,20 @@ body {
   font-family: var(--font-body);
   font-size: 16px;
   line-height: 1.6;
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+.hp-field {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 body.mobile-menu-open {
@@ -2456,7 +2469,11 @@ input, textarea, button, select, a {
    ========================================================================== */
 .cert-modal {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  max-width: 100vw;
   z-index: 99999;
   display: flex;
   align-items: center;
@@ -2464,6 +2481,7 @@ input, textarea, button, select, a {
   padding: 24px;
   padding-top: calc(24px + var(--safe-top));
   padding-bottom: calc(24px + var(--safe-bottom));
+  box-sizing: border-box;
   opacity: 0;
   visibility: hidden;
   transition: opacity 0.3s ease, visibility 0.3s ease;
@@ -3270,9 +3288,10 @@ input, textarea, button, select, a {
   }
 
   .modal-window {
-    width: 100%;
+    width: calc(100vw - 24px);
     min-width: 0;
     max-width: calc(100vw - 24px);
+    margin: 0 auto;
     border-radius: 18px;
     max-height: 90vh;
     max-height: 90dvh;
