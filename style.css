@@ -3255,7 +3255,15 @@ input, textarea, button, select, a {
     display: none; /* Tooltips hidden on mobile touch to avoid clutter */
   }
 
+  .cert-modal {
+    padding: 12px;
+    padding-top: calc(12px + var(--safe-top));
+    padding-bottom: calc(12px + var(--safe-bottom));
+  }
+
   .modal-window {
+    width: 100%;
+    max-width: 100%;
     border-radius: 18px;
     max-height: 90vh;
     max-height: 90dvh;
