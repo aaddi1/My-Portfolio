@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="16" flood-color="#0f172a" flood-opacity="0.1"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="720" fill="#ffffff"/>
+  <g filter="url(#cardShadow)">
+    <rect x="160" y="60" width="880" height="600" rx="28" fill="url(#bgGrad)" stroke="#cbd5e1" stroke-width="3"/>
+    <clipPath id="cardClip">
+      <rect x="160" y="60" width="880" height="600" rx="28"/>
+    </clipPath>
+    <g clip-path="url(#cardClip)">
+      <!-- Google 4-color bottom bar -->
+      <rect x="160" y="642" width="260" height="18" fill="#ea4335"/>
+      <rect x="420" y="642" width="330" height="18" fill="#4285f4"/>
+      <rect x="750" y="642" width="90" height="18" fill="#34a853"/>
+      <rect x="840" y="642" width="200" height="18" fill="#fbbc05"/>
+    </g>
+  </g>
+  <!-- Google DeepMind Wordmark -->
+  <text x="600" y="168" text-anchor="middle" font-family="Product Sans, Google Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="44" font-weight="500" letter-spacing="-0.5">
+    <tspan fill="#4285f4">G</tspan><tspan fill="#ea4335">o</tspan><tspan fill="#fbbc05">o</tspan><tspan fill="#4285f4">g</tspan><tspan fill="#34a853">l</tspan><tspan fill="#ea4335">e</tspan>
+    <tspan fill="#5f6368" font-weight="400"> DeepMind</tspan>
+  </text>
+  <!-- Title -->
+  <text x="600" y="295" text-anchor="middle" font-family="Google Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="52" font-weight="500" fill="#3c4043">Train A Small</text>
+  <text x="600" y="362" text-anchor="middle" font-family="Google Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="52" font-weight="500" fill="#3c4043">Language Model</text>
+  <!-- Subtitle -->
+  <text x="600" y="445" text-anchor="middle" font-family="Google Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="30" font-weight="400" fill="#5f6368">Transformer &amp; LLM Research</text>
+  <line x1="535" y1="490" x2="665" y2="490" stroke="#dadce0" stroke-width="2.5"/>
+  <!-- Skill Badge label -->
+  <text x="600" y="545" text-anchor="middle" font-family="Google Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="22" font-weight="500" letter-spacing="4" fill="#5f6368">SKILL BADGE &#x2022; ID 29099655</text>
+</svg>

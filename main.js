@@ -34,10 +34,16 @@ const floatingConnectBtn = document.getElementById('floating-connect-btn');
 const certModal = document.getElementById('cert-modal');
 const modalTitle = document.getElementById('modal-title');
 const modalBody = document.getElementById('modal-body');
+const modalCelebrate = document.getElementById('modal-celebrate');
+const modalVerify = document.getElementById('modal-verify');
 const modalDownload = document.getElementById('modal-download');
 const modalClose = document.getElementById('modal-close');
 const modalBackdrop = document.querySelector('.modal-backdrop');
 const legalPdfLink = document.getElementById('legal-pdf-link');
+const celebrationStage = document.getElementById('celebration-stage');
+const celebrationCanvas = document.getElementById('celebration-canvas');
+const celebrationBalloons = document.getElementById('celebration-balloons');
+const celebrationToast = document.getElementById('celebration-toast');
 
 // Form Elements
 const contactForm = document.getElementById('contact-form');
@@ -46,7 +52,12 @@ const formFeedback = document.getElementById('form-feedback');
 
 // State
 const images = new Array(TOTAL_FRAMES + 1);
+const frameBitmaps = new Array(TOTAL_FRAMES + 1);
+const inFlightFrames = new Set();
+const remainingQueue = [];
 let loadedCount = 0;
+let priorityLoadedCount = 0;
+let priorityTotalCount = 1;
 let currentFrame = 1;
 let targetFrame = 1;
 let lastDrawnFrame = -1;
@@ -55,23 +66,33 @@ let isLoaderHidden = false;
 let needsForcedRedraw = false;
 let lastRenderTime = 0;
 let isMobileMenuOpen = false;
+let lastCanvasViewportW = 0;
+let lastCanvasViewportH = 0;
+let cachedMaxScroll = 1;
+let lastScrolledState = null;
 
-// 1. Initialize Smooth Scroll with Lenis (Optimized for Android, Tablets & 120Hz/60Hz Displays)
+function updateScrollMetrics() {
+  cachedMaxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+}
+
+// 1. Initialize Smooth Scroll with Lenis (Silky Flow on Mobile, Tablet & 120Hz/60Hz Displays)
 let lenis;
 let targetProgress = 0;
+const isTouch = isTouchDevice();
 
 try {
-  const isTouch = isTouchDevice();
   if (typeof Lenis === 'function') {
     lenis = new Lenis({
-      duration: isTouch ? 0.45 : 0.75,
+      duration: isTouch ? 0.68 : 0.85,
       easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
       orientation: 'vertical',
       gestureOrientation: 'vertical',
       smoothWheel: true,
       wheelMultiplier: 1.0,
-      touchMultiplier: 1.0,
-      syncTouch: false,
+      touchMultiplier: 1.15,
+      syncTouch: true,
+      syncTouchLerp: 0.085,
+      touchInertiaExponent: 1.5,
       autoRaf: false,
     });
 
@@ -159,13 +180,27 @@ document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
   });
 });
 
-// 2. Resize Canvas Handling (Clamped DPR for Optimal Fillrate on Mobile GPUs)
-function resizeCanvas() {
-  const isMobile = window.innerWidth <= 768;
-  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.25 : 1.5);
+// 2. Resize Canvas Handling (Clamped DPR & Address-Bar Jitter Guard for Mobile/Tablet GPUs)
+function resizeCanvas(force = false) {
   const displayWidth = window.innerWidth;
   const displayHeight = window.innerHeight;
+  const isMobile = displayWidth <= 768;
+  const isTablet = displayWidth > 768 && displayWidth <= 1024;
 
+  // Ignore minor vertical-only height changes caused by mobile browser URL bar show/hide
+  if (
+    !force &&
+    (isMobile || isTablet) &&
+    lastCanvasViewportW === displayWidth &&
+    Math.abs(displayHeight - lastCanvasViewportH) < 110
+  ) {
+    return;
+  }
+
+  lastCanvasViewportW = displayWidth;
+  lastCanvasViewportH = displayHeight;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.25 : isTablet ? 1.35 : 1.5);
   const targetWidth = Math.round(displayWidth * dpr);
   const targetHeight = Math.round(displayHeight * dpr);
 
@@ -178,14 +213,15 @@ function resizeCanvas() {
   }
 }
 
-// 3. Aspect Ratio Cover Drawing with Pixel Rounding for Max Performance
-function drawFrame(img) {
-  if (!img || !img.complete || img.naturalWidth === 0) return;
+// 3. Aspect Ratio Cover Drawing with Pre-Decoded ImageBitmap Support
+function drawFrame(frameSource) {
+  if (!frameSource) return;
 
   const cWidth = canvas.width;
   const cHeight = canvas.height;
-  const iWidth = img.naturalWidth;
-  const iHeight = img.naturalHeight;
+  const iWidth = frameSource.width || frameSource.naturalWidth;
+  const iHeight = frameSource.height || frameSource.naturalHeight;
+  if (!iWidth || !iHeight) return;
 
   const canvasAspect = cWidth / cHeight;
   const imgAspect = iWidth / iHeight;
@@ -205,7 +241,7 @@ function drawFrame(img) {
   }
 
   ctx.drawImage(
-    img,
+    frameSource,
     Math.round(offsetX),
     Math.round(offsetY),
     Math.round(renderWidth),
@@ -213,58 +249,84 @@ function drawFrame(img) {
   );
 }
 
-// 4. Fallback for Nearest Loaded Frame
+// 4. Fallback for Nearest Loaded Frame (Preferring GPU-Ready ImageBitmap)
 function getRenderableFrame(index) {
-  if (images[index] && images[index].isReady) {
-    return images[index];
-  }
+  if (frameBitmaps[index]) return frameBitmaps[index];
+  if (images[index] && images[index].isReady) return images[index];
 
   for (let offset = 1; offset < TOTAL_FRAMES; offset++) {
     const prev = index - offset;
-    if (prev >= 1 && images[prev] && images[prev].isReady) {
-      return images[prev];
+    if (prev >= 1) {
+      if (frameBitmaps[prev]) return frameBitmaps[prev];
+      if (images[prev] && images[prev].isReady) return images[prev];
     }
     const next = index + offset;
-    if (next <= TOTAL_FRAMES && images[next] && images[next].isReady) {
-      return images[next];
+    if (next <= TOTAL_FRAMES) {
+      if (frameBitmaps[next]) return frameBitmaps[next];
+      if (images[next] && images[next].isReady) return images[next];
     }
   }
   return null;
 }
 
-// 5. Load Single Frame with Async Decoding
-async function loadSingleFrame(index) {
-  if (images[index] && images[index].isReady) return images[index];
+// 5. Load Single Frame with Generous Timeout & Pre-Decoded GPU ImageBitmap
+const FRAME_LOAD_TIMEOUT_MS = 12000;
+
+async function loadSingleFrame(index, isPriority = false) {
+  if (images[index]?.isReady) return frameBitmaps[index] || images[index];
+  if (inFlightFrames.has(index)) return null;
+  inFlightFrames.add(index);
 
   return new Promise((resolve) => {
     const img = new Image();
-    img.src = FRAME_PATH(index);
+    img.decoding = 'async';
+    if (isPriority && 'fetchPriority' in img) {
+      img.fetchPriority = 'high';
+    }
 
-    const onReady = async () => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      inFlightFrames.delete(index);
+      loadedCount++;
+      if (isPriority) priorityLoadedCount++;
+      updateLoaderProgress();
+      resolve(result);
+    };
+
+    const timeoutId = setTimeout(() => {
+      finish(null);
+    }, FRAME_LOAD_TIMEOUT_MS);
+
+    img.onload = async () => {
       try {
         if ('decode' in img) {
           await img.decode();
         }
+        if (typeof createImageBitmap === 'function') {
+          frameBitmaps[index] = await createImageBitmap(img);
+        }
       } catch {
-        // Safe decode fallback
+        // Safe decode fallback to HTMLImageElement
       }
       img.isReady = true;
       images[index] = img;
-      loadedCount++;
-      updateLoaderProgress();
-      resolve(img);
+      finish(frameBitmaps[index] || img);
     };
 
-    img.onload = onReady;
     img.onerror = () => {
-      loadedCount++;
-      updateLoaderProgress();
-      resolve(null);
+      finish(null);
     };
+
+    img.src = FRAME_PATH(index);
   });
 }
 
-// 6. Update Loader UI
+// 6. Update Loader UI (Generous 15s Timeout & Priority Keyframe Gate for Zero-Lag Playback)
+const LOADER_SAFETY_TIMEOUT_MS = 15000;
+
 function hideLoader() {
   if (!isLoaderHidden && loader) {
     loader.classList.add('loaded');
@@ -273,46 +335,57 @@ function hideLoader() {
 }
 
 function updateLoaderProgress() {
-  const percent = Math.min(100, Math.round((loadedCount / TOTAL_FRAMES) * 100));
+  const percent = Math.min(100, Math.round((priorityLoadedCount / priorityTotalCount) * 100));
   if (loaderPercent) loaderPercent.textContent = `${percent}%`;
   if (loaderBar) loaderBar.style.width = `${percent}%`;
+}
 
-  // Hide loader immediately once the first frame is ready
-  if (loadedCount >= 1) {
-    hideLoader();
+// Generous safety timeout so slower mobile connections finish preloading without hanging indefinitely
+setTimeout(hideLoader, LOADER_SAFETY_TIMEOUT_MS);
+
+// Boost background loading near user's active scroll position when scrubbing quickly
+function prioritizeFramesNear(centerIndex) {
+  if (remainingQueue.length === 0) return;
+  for (let offset = 6; offset >= -3; offset--) {
+    const idx = centerIndex + offset;
+    if (idx < 2 || idx > TOTAL_FRAMES || images[idx]?.isReady) continue;
+    const qPos = remainingQueue.indexOf(idx);
+    if (qPos > 0) {
+      remainingQueue.splice(qPos, 1);
+      remainingQueue.unshift(idx);
+    }
   }
 }
 
-// Global safety timeout to ensure loader never hangs
-setTimeout(hideLoader, 800);
-
-// 7. Progressive Concurrent Batch Preloading (Prioritized Keyframe Loading)
+// 7. Progressive Concurrent Batch Preloading (Dense Keyframe Grid First, Background Fill Second)
 async function preloadFrames() {
-  // Step 1: Immediately fetch and render Frame 1
-  const firstFrame = await loadSingleFrame(1);
+  // Step 1: Build dense priority queue (Frames 1..24 + every 4th keyframe across the timeline)
+  const priorityQueue = [1];
+  for (let i = 2; i <= 24; i++) {
+    priorityQueue.push(i);
+  }
+  for (let i = 28; i <= TOTAL_FRAMES; i += 4) {
+    if (!priorityQueue.includes(i)) priorityQueue.push(i);
+  }
+  priorityTotalCount = priorityQueue.length;
+
+  // Immediately fetch & render Frame 1 first
+  priorityQueue.shift();
+  const firstFrame = await loadSingleFrame(1, true);
   if (firstFrame) {
     isFirstFrameReady = true;
-    resizeCanvas();
+    resizeCanvas(true);
     drawFrame(firstFrame);
   }
 
-  // Step 2: Load initial 18 sequential frames and keyframe stepping (every 6th frame) for responsive scrub
-  const priorityQueue = [];
-  for (let i = 2; i <= 18; i++) {
-    priorityQueue.push(i);
-  }
-  for (let i = 24; i <= TOTAL_FRAMES; i += 6) {
-    if (!priorityQueue.includes(i)) priorityQueue.push(i);
-  }
-
-  const isMobile = isTouchDevice() || window.innerWidth <= 768;
-  const initialConcurrency = isMobile ? 6 : 10;
+  const isCompact = isTouchDevice() || window.innerWidth <= 1024;
+  const initialConcurrency = isCompact ? 6 : 12;
 
   const priorityWorkers = Array.from({ length: initialConcurrency }, async () => {
     while (priorityQueue.length > 0) {
       const frameIndex = priorityQueue.shift();
       if (frameIndex !== undefined && !images[frameIndex]?.isReady) {
-        await loadSingleFrame(frameIndex);
+        await loadSingleFrame(frameIndex, true);
       }
     }
   });
@@ -320,22 +393,20 @@ async function preloadFrames() {
   await Promise.all(priorityWorkers);
   hideLoader();
 
-  // Step 3: Load remaining frames in background with controlled concurrency
-  const remainingQueue = [];
+  // Step 2: Fill remaining intermediate frames smoothly in background
   for (let i = 2; i <= TOTAL_FRAMES; i++) {
     if (!images[i]?.isReady) {
       remainingQueue.push(i);
     }
   }
 
-  const backgroundConcurrency = isMobile ? 3 : 6;
+  const backgroundConcurrency = isCompact ? 4 : 6;
   const bgWorkers = Array.from({ length: backgroundConcurrency }, async () => {
     while (remainingQueue.length > 0) {
       const frameIndex = remainingQueue.shift();
-      if (frameIndex !== undefined) {
-        await loadSingleFrame(frameIndex);
-        // Small yield to keep UI frame thread unblocked
-        await new Promise((r) => setTimeout(r, 8));
+      if (frameIndex !== undefined && !images[frameIndex]?.isReady) {
+        await loadSingleFrame(frameIndex, false);
+        await new Promise((r) => setTimeout(r, isCompact ? 12 : 6));
       }
     }
   });
@@ -343,43 +414,41 @@ async function preloadFrames() {
   await Promise.all(bgWorkers);
 }
 
-// 8. Animation & Render Loop with Direct Delta-Time Damping (Zero Lag, Silky 120Hz/60Hz)
+// 8. Animation & Render Loop with Zero Layout Thrash & Silky Flow
 function render(time) {
   if (lenis && typeof lenis.raf === 'function') {
     lenis.raf(time);
   }
 
-  // Header glass state toggle on scroll
   const scrollY = window.scrollY || window.pageYOffset || 0;
-  if (scrollY > 30) {
-    siteHeader?.classList.add('scrolled');
-  } else {
-    siteHeader?.classList.remove('scrolled');
+  const isScrolled = scrollY > 30;
+  if (isScrolled !== lastScrolledState) {
+    siteHeader?.classList.toggle('scrolled', isScrolled);
+    lastScrolledState = isScrolled;
   }
 
-  const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
   let progress = targetProgress;
   if (lenis && typeof lenis.progress === 'number' && !isNaN(lenis.progress) && lenis.progress >= 0) {
     progress = Math.max(0, Math.min(1, lenis.progress));
   } else {
-    progress = Math.max(0, Math.min(1, scrollY / maxScroll));
+    progress = Math.max(0, Math.min(1, scrollY / cachedMaxScroll));
   }
 
-  // Top scroll progress bar
+  // GPU-composited scroll progress bar
   if (scrollProgressBar) {
-    scrollProgressBar.style.width = `${progress * 100}%`;
+    scrollProgressBar.style.transform = `scaleX(${progress})`;
   }
 
   targetFrame = 1 + progress * (TOTAL_FRAMES - 1);
 
-  // Time-delta normalized exponential damping tuned for instantaneous tracking without lag
+  // Smooth time-delta normalized damping tuned for fluid flow across 60Hz/90Hz/120Hz displays
   const dt = lastRenderTime ? Math.min((time - lastRenderTime) / 1000, 0.05) : 0.016;
   lastRenderTime = time;
 
-  const damping = 1 - Math.exp(-28 * dt);
+  const dampingSpeed = isTouch ? 15 : 19;
+  const damping = 1 - Math.exp(-dampingSpeed * dt);
   currentFrame += (targetFrame - currentFrame) * damping;
 
-  // Snap to target if within micro-threshold to eliminate redundant repaints
   if (Math.abs(targetFrame - currentFrame) < 0.02) {
     currentFrame = targetFrame;
   }
@@ -388,9 +457,12 @@ function render(time) {
   const roundedFrame = Math.round(clampedFrame);
 
   if (roundedFrame !== lastDrawnFrame || needsForcedRedraw) {
-    const frameImg = getRenderableFrame(roundedFrame);
-    if (frameImg) {
-      drawFrame(frameImg);
+    if (!images[roundedFrame]?.isReady) {
+      prioritizeFramesNear(roundedFrame);
+    }
+    const frameSource = getRenderableFrame(roundedFrame);
+    if (frameSource) {
+      drawFrame(frameSource);
       lastDrawnFrame = roundedFrame;
       needsForcedRedraw = false;
     }
@@ -426,14 +498,17 @@ const certsSection = document.getElementById('certificates');
 const toggleCertsBtn = document.getElementById('toggle-certs-btn');
 const toggleCertsText = document.getElementById('toggle-certs-text');
 const certExpandWrap = document.querySelector('.cert-expand-wrap');
+const collapsedCertCount = document.querySelectorAll('.cert-card.cert-collapsed-item').length;
+const defaultMoreLabel = collapsedCertCount > 0 ? `VIEW MORE (${collapsedCertCount} MORE)` : 'VIEW MORE';
 let isCertsExpanded = false;
 
 toggleCertsBtn?.addEventListener('click', () => {
   isCertsExpanded = !isCertsExpanded;
   certsSection?.classList.toggle('expanded', isCertsExpanded);
   if (toggleCertsText) {
-    toggleCertsText.textContent = isCertsExpanded ? 'VIEW LESS' : 'VIEW MORE (17+)';
+    toggleCertsText.textContent = isCertsExpanded ? 'VIEW LESS' : defaultMoreLabel;
   }
+  updateScrollMetrics();
   if (lenis && typeof lenis.resize === 'function') {
     lenis.resize();
   }
@@ -453,11 +528,12 @@ certFilterBtns.forEach((btn) => {
       if (certExpandWrap) certExpandWrap.style.display = 'flex';
       certCards.forEach((card) => {
         card.classList.remove('hidden');
+        card.style.display = '';
       });
     } else {
       if (certExpandWrap) certExpandWrap.style.display = 'none';
       certCards.forEach((card) => {
-        const categories = card.getAttribute('data-category') || '';
+        const categories = (card.getAttribute('data-category') || '').split(/\s+/);
         if (categories.includes(filter)) {
           card.classList.remove('hidden');
           card.style.display = 'flex';
@@ -468,6 +544,7 @@ certFilterBtns.forEach((btn) => {
       });
     }
 
+    updateScrollMetrics();
     if (lenis && typeof lenis.resize === 'function') {
       lenis.resize();
     }
@@ -475,9 +552,18 @@ certFilterBtns.forEach((btn) => {
 });
 
 // 11. Modal Handlers for Certificates & Legal Terms (Mobile & Tablet Optimized)
-function openModal(src, title, type, previewSrc) {
+function openModal(src, title, type, previewSrc, verifyUrl) {
   if (!certModal) return;
   modalTitle.textContent = title || 'Document';
+  if (modalVerify) {
+    if (verifyUrl) {
+      modalVerify.href = verifyUrl;
+      modalVerify.hidden = false;
+    } else {
+      modalVerify.href = '#';
+      modalVerify.hidden = true;
+    }
+  }
   if (modalDownload) {
     modalDownload.href = src;
     modalDownload.setAttribute('download', title || 'document');
@@ -528,8 +614,235 @@ function openModal(src, title, type, previewSrc) {
   if (lenis && typeof lenis.stop === 'function') lenis.stop();
 }
 
+function stopCelebration() {
+  if (celebrationTimerId) {
+    clearTimeout(celebrationTimerId);
+    celebrationTimerId = null;
+  }
+  if (celebrationBurstTimerId) {
+    clearTimeout(celebrationBurstTimerId);
+    celebrationBurstTimerId = null;
+  }
+  if (celebrationRafId) {
+    cancelAnimationFrame(celebrationRafId);
+    celebrationRafId = null;
+  }
+  celebrationStage?.classList.remove('active');
+  celebrationStage?.setAttribute('aria-hidden', 'true');
+  celebrationToast?.classList.remove('active');
+  celebrationToast?.setAttribute('aria-hidden', 'true');
+  modalCelebrate?.classList.remove('celebrating');
+  if (celebrationBalloons) celebrationBalloons.innerHTML = '';
+  if (celebrationCanvas) {
+    const cctx = celebrationCanvas.getContext('2d');
+    if (cctx) cctx.clearRect(0, 0, celebrationCanvas.width, celebrationCanvas.height);
+  }
+}
+
+let celebrationTimerId = null;
+let celebrationBurstTimerId = null;
+let celebrationRafId = null;
+
+function playCelebrationAudio() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ac = new AudioCtx();
+    const now = ac.currentTime;
+
+    // Popper "pop!" impulse
+    const popOsc = ac.createOscillator();
+    const popGain = ac.createGain();
+    popOsc.type = 'triangle';
+    popOsc.frequency.setValueAtTime(220, now);
+    popOsc.frequency.exponentialRampToValueAtTime(52, now + 0.11);
+    popGain.gain.setValueAtTime(0.28, now);
+    popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    popOsc.connect(popGain).connect(ac.destination);
+    popOsc.start(now);
+    popOsc.stop(now + 0.14);
+
+    // Light clapping bursts over ~2.8s
+    const sampleRate = ac.sampleRate;
+    const clapBuffer = ac.createBuffer(1, Math.floor(sampleRate * 0.08), sampleRate);
+    const data = clapBuffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (sampleRate * 0.022));
+    }
+
+    for (let i = 0; i < 14; i++) {
+      const t = now + 0.12 + i * 0.18 + (Math.random() * 0.05);
+      const src = ac.createBufferSource();
+      src.buffer = clapBuffer;
+      const filter = ac.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1100 + Math.random() * 700;
+      filter.Q.value = 1.4;
+      const g = ac.createGain();
+      const fade = i > 10 ? 0.45 : 1;
+      g.gain.setValueAtTime(0.11 * fade, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+      src.connect(filter).connect(g).connect(ac.destination);
+      src.start(t);
+    }
+
+    setTimeout(() => {
+      ac.close().catch(() => {});
+    }, 3900);
+  } catch {
+    // Audio optional
+  }
+}
+
+function triggerCelebration(durationMs = 4000) {
+  stopCelebration();
+  if (!celebrationStage || !celebrationCanvas || !celebrationBalloons) return;
+
+  playCelebrationAudio();
+
+  celebrationStage.classList.add('active');
+  celebrationStage.setAttribute('aria-hidden', 'false');
+  celebrationToast?.classList.add('active');
+  celebrationToast?.setAttribute('aria-hidden', 'false');
+  modalCelebrate?.classList.add('celebrating');
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  celebrationCanvas.width = vw * dpr;
+  celebrationCanvas.height = vh * dpr;
+  const cctx = celebrationCanvas.getContext('2d');
+  cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const colors = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#a78bfa', '#ffffff', '#fb7185'];
+  const particles = [];
+
+  function spawnPopperBurst(originX, originY, baseAngle, spread, count) {
+    for (let i = 0; i < count; i++) {
+      const angle = baseAngle + (Math.random() - 0.5) * spread;
+      const speed = 9 + Math.random() * 14;
+      particles.push({
+        x: originX,
+        y: originY,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        w: 6 + Math.random() * 7,
+        h: 4 + Math.random() * 5,
+        color: colors[Math.floor(Math.random() * colors.length)],
+        rot: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 0.28,
+        tilt: Math.random() * Math.PI,
+        tiltSpeed: 0.08 + Math.random() * 0.12,
+        isCircle: Math.random() < 0.22,
+      });
+    }
+  }
+
+  const isCompactViewport = vw <= 1024;
+  const sidePopCount = isCompactViewport ? 60 : 95;
+  const topPopCount = isCompactViewport ? 35 : 55;
+  const followPopCount = isCompactViewport ? 40 : 65;
+
+  // Twin side party poppers + top center burst
+  spawnPopperBurst(vw * 0.08, vh * 0.92, -Math.PI / 3, 0.75, sidePopCount);
+  spawnPopperBurst(vw * 0.92, vh * 0.92, (-2 * Math.PI) / 3, 0.75, sidePopCount);
+  spawnPopperBurst(vw * 0.5, vh * 0.22, Math.PI / 2, Math.PI * 1.4, topPopCount);
+
+  celebrationBurstTimerId = setTimeout(() => {
+    spawnPopperBurst(vw * 0.16, vh * 0.85, -Math.PI / 2.6, 0.8, followPopCount);
+    spawnPopperBurst(vw * 0.84, vh * 0.85, -Math.PI + Math.PI / 2.6, 0.8, followPopCount);
+  }, 850);
+
+  // Liquid-glass translucent balloons
+  const balloonTints = [
+    'rgba(251, 191, 36, 0.62)',
+    'rgba(56, 189, 248, 0.60)',
+    'rgba(16, 185, 129, 0.62)',
+    'rgba(244, 114, 182, 0.60)',
+    'rgba(167, 139, 250, 0.62)',
+    'rgba(255, 255, 255, 0.45)',
+  ];
+
+  const balloonCount = isCompactViewport ? 11 : 18;
+  for (let i = 0; i < balloonCount; i++) {
+    const b = document.createElement('div');
+    b.className = 'glass-balloon';
+    b.style.left = `${4 + Math.random() * 90}%`;
+    b.style.backgroundColor = balloonTints[i % balloonTints.length];
+    b.style.setProperty('--dur', `${3.1 + Math.random() * 0.85}s`);
+    b.style.setProperty('--delay', `${Math.random() * 0.65}s`);
+    b.style.setProperty('--sway', `${(Math.random() - 0.5) * 80}px`);
+    b.style.setProperty('--rot', `${(Math.random() - 0.5) * 18}deg`);
+    celebrationBalloons.appendChild(b);
+  }
+
+  // Floating clapping badges
+  const clapCount = isCompactViewport ? 8 : 12;
+  for (let i = 0; i < clapCount; i++) {
+    const clap = document.createElement('div');
+    clap.className = 'floating-clap-badge';
+    clap.textContent = '👏';
+    clap.style.left = `${6 + Math.random() * 86}%`;
+    clap.style.setProperty('--dur', `${2.8 + Math.random() * 1.0}s`);
+    clap.style.setProperty('--delay', `${Math.random() * 0.85}s`);
+    clap.style.setProperty('--sway', `${(Math.random() - 0.5) * 60}px`);
+    celebrationBalloons.appendChild(clap);
+  }
+
+  const startTime = performance.now();
+  function animateConfetti(now) {
+    const elapsed = now - startTime;
+    const progress = Math.min(elapsed / durationMs, 1);
+    const fadeOut = progress > 0.82 ? Math.max(0, (1 - progress) / 0.18) : 1;
+
+    cctx.clearRect(0, 0, vw, vh);
+    cctx.save();
+    cctx.globalAlpha = fadeOut;
+
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      p.vx *= 0.985;
+      p.vy = p.vy * 0.985 + 0.28;
+      p.x += p.vx;
+      p.y += p.vy;
+      p.rot += p.rotSpeed;
+      p.tilt += p.tiltSpeed;
+
+      cctx.save();
+      cctx.translate(p.x, p.y);
+      cctx.rotate(p.rot);
+      cctx.scale(1, Math.cos(p.tilt));
+      cctx.fillStyle = p.color;
+      if (p.isCircle) {
+        cctx.beginPath();
+        cctx.arc(0, 0, p.w * 0.45, 0, Math.PI * 2);
+        cctx.fill();
+      } else {
+        cctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+      }
+      cctx.restore();
+    }
+
+    cctx.restore();
+    if (elapsed < durationMs) {
+      celebrationRafId = requestAnimationFrame(animateConfetti);
+    }
+  }
+  celebrationRafId = requestAnimationFrame(animateConfetti);
+
+  celebrationTimerId = setTimeout(stopCelebration, durationMs);
+}
+
+modalCelebrate?.addEventListener('click', () => {
+  triggerCelebration(4000);
+});
+
 function closeModal() {
   if (!certModal) return;
+  stopCelebration();
+  if (document.activeElement && certModal.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
   certModal.classList.remove('active');
   certModal.setAttribute('aria-hidden', 'true');
   modalBody.innerHTML = '';
@@ -537,15 +850,22 @@ function closeModal() {
   if (lenis && typeof lenis.start === 'function') lenis.start();
 }
 
+document.querySelectorAll('.cert-verify-link').forEach((link) => {
+  link.addEventListener('click', (e) => {
+    e.stopPropagation();
+  });
+});
+
 document.querySelectorAll('.cert-card').forEach((card) => {
   card.addEventListener('click', () => {
     const src = card.getAttribute('data-src');
     const title = card.getAttribute('data-title');
     const type = card.getAttribute('data-type') || 'pdf';
+    const verifyUrl = card.getAttribute('data-verify') || '';
     const thumbImg = card.querySelector('.cert-thumb-img');
     const previewSrc = thumbImg ? thumbImg.src : null;
     if (src) {
-      openModal(src, title, type, previewSrc);
+      openModal(src, title, type, previewSrc, verifyUrl);
     }
   });
 });
@@ -585,24 +905,27 @@ function handleResize() {
   clearTimeout(resizeDebounceTimer);
   resizeDebounceTimer = setTimeout(() => {
     resizeCanvas();
+    updateScrollMetrics();
     if (lenis && typeof lenis.resize === 'function') {
       lenis.resize();
     }
-  }, 100);
+  }, 120);
 }
 
 window.addEventListener('resize', handleResize, { passive: true });
 window.addEventListener('orientationchange', () => {
   setTimeout(() => {
-    resizeCanvas();
+    resizeCanvas(true);
+    updateScrollMetrics();
     if (lenis && typeof lenis.resize === 'function') {
       lenis.resize();
     }
-  }, 150);
+  }, 160);
 });
 
 window.addEventListener('DOMContentLoaded', () => {
-  resizeCanvas();
+  resizeCanvas(true);
+  updateScrollMetrics();
   preloadFrames();
   requestAnimationFrame(render);
 });

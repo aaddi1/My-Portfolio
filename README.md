@@ -57,7 +57,7 @@ Experience the interactive 3D scroll canvas and Apple Clear Liquid Glass system:
 │  │  • About Me (Framed Avatar + Experience Telemetry)               │  │
 │  │  • 5x Services Grid (3D Modeling, Shaders, Animations, CAD)      │  │
 │  │  • 4x Featured Repositories (NEXUS, Cinder House, Advocate, Star)│  │
-│  │  • 16x Verified Credentials (With Filter Tabs & Modal Lightbox)  │  │
+│  │  • 33x Verified Credentials (Ranked by Importance + Tier Ribbons)│  │
 │  │  • Verified Client Reviews & Interactive Contact Form            │  │
 │  │  • 4-Column Footer + Official 2-Page Legal Notice (PDF)          │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
@@ -90,9 +90,9 @@ Experience the interactive 3D scroll canvas and Apple Clear Liquid Glass system:
 - **Hover Micro-Interactions:** Elevation lift and dynamic specular sheen on cards and badges.
 
 ### 📜 3. Verified Credentials & Interactive Lightbox
-- **17 Verified Certifications & Badges:** Features IBM SkillsBuild (AI Fundamentals), Oracle Java Learning Explorer, Google Play Academy, Claude Academy (101, CLI & In Action), Microsoft Blazor, AWS Cloud Developer, BCG X Generative AI, Bank of America Global Markets, Deloitte Cybersecurity, ISRO / IIRS Outreach, HP LIFE, Mastercard Consulting, and Scaler Academy.
-- **Category Filter Tabs:** Instant sorting by `ALL (17)`, `AI & CLAUDE`, `CLOUD & GOOGLE`, `ENTERPRISE`, and `ENGINEERING`.
-- **Generated PNG Document Previews:** Instant visual previews with zoom expand triggers and modal lightbox support for PDF inspection.
+- **33 Verified Certifications & Badges (Sorted by Importance):** Synced across LinkedIn and official registries, featuring Google Cloud (Deploy Multi-Agent Architectures, Vertex AI Gemini API, AI Studio, Speech & Language APIs, Gemini Enterprise), Google DeepMind (Train A Small Language Model), Google AI Essentials Specialization & Prompting Essentials, Anthropic Claude Academy (Claude Code in Action, Code 101, 101), IIRS / ISRO (AI/ML for HydroInformatics, Vigyaan Charcha), Google Play Academy, Cisco Networking Academy (Cybersecurity), IBM SkillsBuild (AI Fundamentals), Oracle Java, Microsoft Blazor, AWS, BCG X, Bank of America, Deloitte, Mastercard, HP LIFE, Simplilearn, MyGov/DSCI, and EPFO.
+- **Importance Tier Ribbons & Category Filters:** Frosted glass tier ribbons (`FLAGSHIP`, `SPECIALIZATION`, `VERIFIED`, `SIMULATION`, `COURSE`) paired with instant category filtering (`ALL (33)`, `AI & AGENTS (19)`, `CLOUD & GOOGLE (21)`, `CYBERSECURITY (3)`, `ENGINEERING (19)`, `ENTERPRISE (14)`).
+- **Generated PNG Document Previews & One-Click Verification:** Instant visual previews with modal lightbox inspection and direct official verification links (Credly, Coursera, Google Skills, Anthropic, ISRO, Forage).
 
 ### 📂 4. Featured GitHub Repositories
 - **[NEXUS](https://github.com/aaddi1/NEXUS):** Full-stack business management platform with CRM, real-time inventory tracking, and predictive analytics (Node.js, PostgreSQL, Python, C++).
