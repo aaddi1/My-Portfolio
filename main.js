@@ -1,4 +1,4 @@
-import Lenis from 'lenis';
+import Lenis from './libs/lenis.mjs';
 
 const TOTAL_FRAMES = 240;
 const FRAME_PATH = (index) => `./frames/frame_${String(index).padStart(6, '0')}.jpg`;
