@@ -29,7 +29,10 @@ const isLowMemoryDevice =
 
 // DOM Elements
 const canvas = document.getElementById('animation-canvas');
-const ctx = canvas.getContext('2d', isIOS ? { alpha: false } : { alpha: false, desynchronized: true });
+const ctx =
+  canvas instanceof HTMLCanvasElement
+    ? canvas.getContext('2d', isIOS ? { alpha: false } : { alpha: false, desynchronized: true })
+    : null;
 const loader = document.getElementById('loader');
 const loaderPercent = document.getElementById('loader-percent');
 const loaderBar = document.getElementById('loader-bar');
@@ -106,6 +109,24 @@ function updateScrollMetrics() {
 }
 
 // 1. Initialize Smooth Scroll with Lenis (Native iOS/Touch Momentum + Silky Desktop Wheel)
+function createLenisFallback() {
+  return {
+    raf: (_time) => {},
+    scrollTo: (target, _options) => {
+      const el = typeof target === 'string' ? document.querySelector(target) : target;
+      if (el instanceof Element) {
+        el.scrollIntoView({ behavior: 'smooth' });
+      } else if (typeof target === 'number') {
+        window.scrollTo({ top: target, behavior: 'smooth' });
+      }
+    },
+    resize: () => {},
+    stop: () => {},
+    start: () => {},
+    progress: 0,
+  };
+}
+
 let lenis;
 let targetProgress = 0;
 
@@ -132,14 +153,7 @@ try {
   }
 } catch (err) {
   console.warn('Lenis fallback active:', err);
-  lenis = {
-    raf: () => {},
-    scrollTo: (target) => {
-      target?.scrollIntoView({ behavior: 'smooth' });
-    },
-    resize: () => {},
-    progress: 0,
-  };
+  lenis = createLenisFallback();
 }
 
 // Mobile Menu Open/Close Controls
@@ -180,7 +194,13 @@ mobileNavLinks.forEach((link) => {
 
 // Close mobile menu on outside click or escape
 document.addEventListener('click', (e) => {
-  if (isMobileMenuOpen && mobileNavDrawer && !mobileNavDrawer.contains(e.target) && !mobileMenuToggle?.contains(e.target)) {
+  if (
+    isMobileMenuOpen &&
+    mobileNavDrawer &&
+    e.target instanceof Node &&
+    !mobileNavDrawer.contains(e.target) &&
+    !mobileMenuToggle?.contains(e.target)
+  ) {
     toggleMobileMenu(false);
   }
 });
@@ -199,7 +219,7 @@ document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
       if (lenis && typeof lenis.scrollTo === 'function') {
         lenis.scrollTo(target, { offset: -headerOffset, duration: 0.85 });
       } else {
-        const top = target.getBoundingClientRect().top + window.pageYOffset - headerOffset;
+        const top = target.getBoundingClientRect().top + (window.scrollY || 0) - headerOffset;
         window.scrollTo({ top, behavior: 'smooth' });
       }
     }
@@ -208,6 +228,7 @@ document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
 
 // 2. Resize Canvas Handling (Clamped DPR & Address-Bar Jitter Guard for Mobile/Tablet GPUs)
 function resizeCanvas(force = false) {
+  if (!(canvas instanceof HTMLCanvasElement) || !ctx) return;
   const displayWidth = window.innerWidth;
   const displayHeight = window.innerHeight;
   const isMobile = displayWidth <= 768;
@@ -241,7 +262,7 @@ function resizeCanvas(force = false) {
 
 // 3. Aspect Ratio Cover Drawing with Pre-Decoded ImageBitmap Support
 function drawFrame(frameSource) {
-  if (!frameSource) return;
+  if (!frameSource || !(canvas instanceof HTMLCanvasElement) || !ctx) return;
 
   const cWidth = canvas.width;
   const cHeight = canvas.height;
@@ -315,6 +336,7 @@ function rasterizeScaledSurface(source, maxW, maxH) {
   offscreen.width = w;
   offscreen.height = h;
   const octx = offscreen.getContext('2d', { alpha: false });
+  if (!octx) return offscreen;
   octx.drawImage(source, 0, 0, w, h);
   return offscreen;
 }
@@ -673,7 +695,7 @@ function render(time) {
     lenis.raf(time);
   }
 
-  const scrollY = window.scrollY || window.pageYOffset || 0;
+  const scrollY = window.scrollY || 0;
   const isScrolled = scrollY > 30;
   if (isScrolled !== lastScrolledState) {
     siteHeader?.classList.toggle('scrolled', isScrolled);
@@ -729,7 +751,11 @@ floatingConnectBtn?.addEventListener('click', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-  if (floatingConnectHub?.classList.contains('active') && !floatingConnectHub.contains(e.target)) {
+  if (
+    floatingConnectHub?.classList.contains('active') &&
+    e.target instanceof Node &&
+    !floatingConnectHub.contains(e.target)
+  ) {
     floatingConnectHub.classList.remove('active');
     floatingConnectBtn?.setAttribute('aria-expanded', 'false');
   }
@@ -807,11 +833,11 @@ certFilterBtns.forEach((btn) => {
 // 11. Modal Handlers for Certificates & Legal Terms (Mobile & Tablet Optimized)
 let lastFocusedElement = null;
 
-function openModal(src, title, type, previewSrc, verifyUrl) {
-  if (!certModal) return;
+function openModal(src, title, type, previewSrc = '', verifyUrl = '') {
+  if (!certModal || !modalBody) return;
   lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  modalTitle.textContent = title || 'Document';
-  if (modalVerify) {
+  if (modalTitle) modalTitle.textContent = title || 'Document';
+  if (modalVerify instanceof HTMLAnchorElement) {
     if (verifyUrl) {
       modalVerify.href = verifyUrl;
       modalVerify.hidden = false;
@@ -820,7 +846,7 @@ function openModal(src, title, type, previewSrc, verifyUrl) {
       modalVerify.hidden = true;
     }
   }
-  if (modalDownload) {
+  if (modalDownload instanceof HTMLAnchorElement) {
     modalDownload.href = src;
     modalDownload.setAttribute('download', title || 'document');
   }
@@ -969,9 +995,11 @@ function triggerCelebration(durationMs = 4000) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  if (!(celebrationCanvas instanceof HTMLCanvasElement)) return;
   celebrationCanvas.width = vw * dpr;
   celebrationCanvas.height = vh * dpr;
   const cctx = celebrationCanvas.getContext('2d');
+  if (!cctx) return;
   cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const colors = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#a78bfa', '#ffffff', '#fb7185'];
@@ -1100,12 +1128,12 @@ modalCelebrate?.addEventListener('click', () => {
 function closeModal() {
   if (!certModal) return;
   stopCelebration();
-  if (document.activeElement && certModal.contains(document.activeElement)) {
+  if (document.activeElement instanceof HTMLElement && certModal.contains(document.activeElement)) {
     document.activeElement.blur();
   }
   certModal.classList.remove('active');
   certModal.setAttribute('aria-hidden', 'true');
-  modalBody.replaceChildren();
+  modalBody?.replaceChildren();
   document.body.style.overflow = '';
   if (lenis && typeof lenis.start === 'function') lenis.start();
   if (lastFocusedElement && typeof lastFocusedElement.focus === 'function') {
@@ -1127,7 +1155,7 @@ document.querySelectorAll('.cert-card').forEach((card) => {
     const type = card.getAttribute('data-type') || 'pdf';
     const verifyUrl = card.getAttribute('data-verify') || '';
     const thumbImg = card.querySelector('.cert-thumb-img');
-    const previewSrc = thumbImg ? thumbImg.src : null;
+    const previewSrc = thumbImg instanceof HTMLImageElement ? thumbImg.src : '';
     if (src) {
       openModal(src, title, type, previewSrc, verifyUrl);
     }
@@ -1137,7 +1165,7 @@ document.querySelectorAll('.cert-card').forEach((card) => {
 // Legal Notice PDF Modal Trigger
 legalPdfLink?.addEventListener('click', (e) => {
   e.preventDefault();
-  openModal('./legal-notice.pdf', 'Intellectual Property, Copyright & Legal Terms Notice — Aryan Sharma', 'pdf', './portfolio_thumbnail.png');
+  openModal('./legal-notice.pdf', 'Intellectual Property, Copyright & Legal Terms Notice — Aryan Sharma', 'pdf', './portfolio_thumbnail.png', '');
 });
 
 modalClose?.addEventListener('click', closeModal);
@@ -1147,10 +1175,16 @@ modalBackdrop?.addEventListener('click', closeModal);
 const submitBtnText = document.getElementById('submit-btn-text');
 let lastContactSubmitAt = 0;
 
+function getFieldValue(form, selector) {
+  const el = form.querySelector(selector);
+  return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value.trim() : '';
+}
+
 contactForm?.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!(contactForm instanceof HTMLFormElement) || !formFeedback) return;
 
-  const honeypot = contactForm.querySelector('input[name="company_website"]')?.value?.trim();
+  const honeypot = getFieldValue(contactForm, 'input[name="company_website"]');
   if (honeypot) {
     contactForm.reset();
     return;
@@ -1163,10 +1197,10 @@ contactForm?.addEventListener('submit', async (e) => {
     return;
   }
 
-  const nameVal = contactForm.querySelector('#name')?.value?.trim() || '';
-  const emailVal = contactForm.querySelector('#email')?.value?.trim() || '';
-  const phoneVal = contactForm.querySelector('#phone')?.value?.trim() || '';
-  const msgVal = contactForm.querySelector('#message')?.value?.trim() || '';
+  const nameVal = getFieldValue(contactForm, '#name');
+  const emailVal = getFieldValue(contactForm, '#email');
+  const phoneVal = getFieldValue(contactForm, '#phone');
+  const msgVal = getFieldValue(contactForm, '#message');
 
   if (!nameVal || !emailVal || !msgVal) {
     formFeedback.textContent = 'Please complete your name, email, and project details.';
@@ -1176,7 +1210,7 @@ contactForm?.addEventListener('submit', async (e) => {
 
   const originalText = submitBtnText ? submitBtnText.textContent : 'SEND MESSAGE';
   if (submitBtnText) submitBtnText.textContent = 'SENDING...';
-  submitBtn.disabled = true;
+  if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = true;
 
   const endpoint = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_CONTACT_ENDPOINT : '';
   try {
@@ -1200,9 +1234,9 @@ contactForm?.addEventListener('submit', async (e) => {
     formFeedback.className = 'form-feedback';
   } finally {
     if (submitBtnText) submitBtnText.textContent = originalText;
-    submitBtn.disabled = false;
+    if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = false;
     setTimeout(() => {
-      formFeedback.className = 'form-feedback';
+      if (formFeedback) formFeedback.className = 'form-feedback';
     }, 5000);
   }
 });
