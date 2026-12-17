@@ -1313,6 +1313,31 @@ function initPortfolio() {
   resizeCanvas(true);
   setupTestimonialsCarousel();
   updateScrollMetrics();
+
+  // Keep scroll bounds and Lenis limit synced with any dynamic height changes down to the footer
+  if (typeof ResizeObserver === 'function' && document.body) {
+    let bodyResizeTick = false;
+    const bodyObserver = new ResizeObserver(() => {
+      if (bodyResizeTick) return;
+      bodyResizeTick = true;
+      requestAnimationFrame(() => {
+        bodyResizeTick = false;
+        updateScrollMetrics();
+        if (lenis && typeof lenis.resize === 'function') {
+          lenis.resize();
+        }
+      });
+    });
+    bodyObserver.observe(document.body);
+  }
+
+  window.addEventListener('load', () => {
+    updateScrollMetrics();
+    if (lenis && typeof lenis.resize === 'function') {
+      lenis.resize();
+    }
+  });
+
   preloadFrames();
   requestAnimationFrame(render);
 }

@@ -50,8 +50,9 @@
 }
 
 html {
-  scroll-behavior: smooth;
-  height: 100%;
+  scroll-behavior: auto;
+  height: auto;
+  min-height: 100%;
   overflow-x: clip;
   max-width: 100%;
 }
@@ -1464,8 +1465,6 @@ input, textarea, button, select, a {
   overflow: hidden;
   min-height: 465px;
   cursor: pointer;
-  content-visibility: auto;
-  contain-intrinsic-size: 465px;
   transition: all 0.35s var(--ease-out), opacity 0.3s ease, transform 0.3s ease;
 }
 
@@ -2234,8 +2233,13 @@ input, textarea, button, select, a {
   display: grid;
   grid-template-columns: 1.1fr 1.1fr 1.2fr 1.6fr;
   gap: 36px;
+  width: 100%;
   padding: 48px 0 calc(64px + var(--safe-bottom));
   border-top: 1px solid var(--glass-border);
+}
+
+.footer-col {
+  min-width: 0;
 }
 
 .footer-heading {
@@ -2353,6 +2357,7 @@ input, textarea, button, select, a {
   color: #ffffff !important;
   padding: 10px 14px;
   min-height: 40px;
+  max-width: 100%;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid var(--glass-border);
@@ -2360,6 +2365,10 @@ input, textarea, button, select, a {
   transition: all 0.25s ease;
   width: fit-content;
   margin-top: 4px;
+}
+
+.legal-pdf-btn svg {
+  flex-shrink: 0;
 }
 
 .legal-pdf-btn:hover {
@@ -3053,11 +3062,6 @@ input, textarea, button, select, a {
     gap: 20px;
   }
 
-  .project-card {
-    content-visibility: auto;
-    contain-intrinsic-size: 420px;
-  }
-
   .testimonials-grid {
     grid-template-columns: repeat(2, 1fr);
     gap: 18px;
@@ -3479,7 +3483,7 @@ input, textarea, button, select, a {
   .site-footer {
     grid-template-columns: 1fr;
     gap: 28px;
-    padding: 32px 0 calc(48px + var(--safe-bottom));
+    padding: 32px 0 calc(92px + var(--safe-bottom));
   }
 
   .floating-connect-hub {
